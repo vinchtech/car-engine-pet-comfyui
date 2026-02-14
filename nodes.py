@@ -50,6 +50,14 @@ def _mask_to_tensor(mask: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(mask)[None, ...]  # 1,H,W
 
 
+def _mask_batch_to_tensor(mask_batch: np.ndarray) -> torch.Tensor:
+    # mask_batch: NxHxW float32 0..1
+    if mask_batch.dtype != np.float32:
+        mask_batch = mask_batch.astype(np.float32)
+    mask_batch = np.clip(mask_batch, 0.0, 1.0)
+    return torch.from_numpy(mask_batch)  # N,H,W
+
+
 def _item_color(item_id: str) -> Tuple[int, int, int]:
     digest = hashlib.sha1(item_id.encode("utf-8")).digest()
     # bright-ish deterministic color
@@ -107,6 +115,26 @@ def _get_item_rotation_deg(item: Dict[str, Any]) -> float:
     return 0.0
 
 
+def _get_item_z_index(item: Dict[str, Any]) -> float:
+    t = item.get("transform")
+    if isinstance(t, dict):
+        z = t.get("zIndex")
+        if z is None:
+            z = t.get("z")
+        try:
+            if z is not None:
+                return float(z)
+        except Exception:
+            pass
+    try:
+        z2 = item.get("zIndex")
+        if z2 is not None:
+            return float(z2)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _get_item_controls(item: Dict[str, Any]) -> Dict[str, Any]:
     c = item.get("controls")
     if isinstance(c, dict):
@@ -126,6 +154,67 @@ def _get_control_number(controls: Dict[str, Any], key: str, default: float) -> f
 
 def _clamp(x: float, lo: float, hi: float) -> float:
     return float(max(lo, min(hi, x)))
+
+
+def _get_item_display(item: Dict[str, Any]) -> Dict[str, Any]:
+    d = item.get("display")
+    if isinstance(d, dict):
+        return d
+    return {}
+
+
+def _get_item_source(item: Dict[str, Any]) -> Dict[str, Any]:
+    s = item.get("source")
+    if isinstance(s, dict):
+        return s
+    return {}
+
+
+def _get_control_string(controls: Dict[str, Any], key: str, default: str) -> str:
+    v = controls.get(key)
+    if isinstance(v, str):
+        return v
+    return default
+
+
+def _normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    item_id = str(item.get("id") or item.get("name") or "item")
+    item_type = item.get("type")
+    item_type_str = item_type.strip() if isinstance(item_type, str) and item_type.strip() else ""
+
+    x, y, w, h = _get_item_rect(item)
+    rotation = _get_item_rotation_deg(item)
+    z_index = _get_item_z_index(item)
+
+    controls = _get_item_controls(item)
+    prompt = _get_control_string(controls, "prompt", "").strip()
+    strength = _clamp(_get_control_number(controls, "strength", 100.0), 0.0, 100.0)
+    opacity = _clamp(_get_control_number(controls, "opacity", 100.0), 0.0, 100.0)
+    feather = _clamp(_get_control_number(controls, "feather", 0.0), 0.0, 100.0)
+
+    display = _get_item_display(item)
+    source = _get_item_source(item)
+
+    return {
+        "id": item_id,
+        "type": item_type_str,
+        "transform": {
+            "x": float(x),
+            "y": float(y),
+            "w": float(w),
+            "h": float(h),
+            "rotation": float(rotation),
+            "zIndex": float(z_index),
+        },
+        "controls": {
+            "prompt": prompt,
+            "strength": float(strength),
+            "opacity": float(opacity),
+            "feather": float(feather),
+        },
+        "display": display,
+        "source": source,
+    }
 
 
 def _rotated_rect_polygon_px(
@@ -377,6 +466,7 @@ class CEPItemMask:
         controls = _get_item_controls(item) if matched else {}
         feather_pct = _clamp(_get_control_number(controls, "feather", 0.0), 0.0, 100.0)
         strength_pct = _clamp(_get_control_number(controls, "strength", 100.0), 0.0, 100.0)
+        opacity_pct = _clamp(_get_control_number(controls, "opacity", 100.0), 0.0, 100.0)
 
         if matched and feather_pct > 0.0:
             # Feather is specified as 0..100. Interpret as % of half the min item dimension.
@@ -389,12 +479,14 @@ class CEPItemMask:
 
         mask = (np.asarray(mask_img).astype(np.float32) / 255.0).clip(0.0, 1.0)
         if matched:
-            mask = (mask * (strength_pct / 100.0)).clip(0.0, 1.0)
+            weight = float(strength_pct / 100.0) * float(opacity_pct / 100.0)
+            mask = (mask * weight).clip(0.0, 1.0)
 
         debug = {
             "ok": True,
             "matched": matched,
             "strength": float(strength_pct / 100.0),
+            "opacity": float(opacity_pct / 100.0),
             "feather_pct": float(feather_pct),
             "warnings": warnings,
         }
@@ -531,6 +623,342 @@ class CEPItemPrompt:
         return ("", 0.0, json.dumps(debug, indent=2))
 
 
+class CEPCanvasExtractBatch:
+    """
+    Extract a batch of item masks and metadata from the rich canvas JSON.
+
+    Outputs are designed for:
+    - regional prompting workflows (masks + per-item prompt/weights)
+    - debug/dev artifacts (preview image + JSON dumps)
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "canvas": ("STRING", {"multiline": True, "default": "{}"}),
+                "width": ("INT", {"default": 512, "min": 32, "max": 4096}),
+                "height": ("INT", {"default": 512, "min": 32, "max": 4096}),
+                "max_items": ("INT", {"default": 8, "min": 1, "max": 128}),
+                "sort_by_zindex": ("BOOLEAN", {"default": True}),
+                "apply_strength": ("BOOLEAN", {"default": True}),
+                "apply_opacity": ("BOOLEAN", {"default": True}),
+                "apply_feather": ("BOOLEAN", {"default": True}),
+                "include_union_mask": ("BOOLEAN", {"default": True}),
+                "include_debug_image": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    RETURN_TYPES = ("MASK", "MASK", "STRING", "STRING", "STRING", "IMAGE", "STRING")
+    RETURN_NAMES = (
+        "masks",
+        "union_mask",
+        "item_ids_json",
+        "items_json",
+        "prompts_json",
+        "debug_image",
+        "debug_json",
+    )
+    FUNCTION = "extract"
+    CATEGORY = "car-engine-pet"
+
+    def extract(
+        self,
+        canvas: str,
+        width: int,
+        height: int,
+        max_items: int,
+        sort_by_zindex: bool,
+        apply_strength: bool,
+        apply_opacity: bool,
+        apply_feather: bool,
+        include_union_mask: bool,
+        include_debug_image: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, str, str, str, torch.Tensor, str]:
+        payload, warnings = _safe_json_loads(canvas)
+
+        schema = payload.get("schema")
+        if schema and isinstance(schema, str) and schema != "car-engine-pet/canvas@1":
+            warnings.append(f"Unexpected schema: {schema}")
+        if not schema:
+            # Allow legacy payloads, but surface a hint for debugging.
+            warnings.append("Missing schema (expected car-engine-pet/canvas@1)")
+
+        cw, ch = _get_canvas_size(payload)
+        raw_items = _iter_items(payload)
+
+        items = raw_items[:]
+        if sort_by_zindex:
+            items.sort(key=lambda it: _get_item_z_index(it))
+
+        selected: List[Dict[str, Any]] = []
+        for it in items:
+            norm = _normalize_item(it)
+            t = norm.get("transform") or {}
+            if float(t.get("w") or 0.0) <= 0.0 or float(t.get("h") or 0.0) <= 0.0:
+                continue
+            selected.append(norm)
+            if len(selected) >= int(max_items):
+                break
+
+        n = len(selected)
+        masks_np = np.zeros((max(1, n), int(height), int(width)), dtype=np.float32)
+        item_ids: List[str] = []
+        prompts: List[Dict[str, Any]] = []
+
+        debug_rgba = Image.new("RGBA", (int(width), int(height)), (0, 0, 0, 0))
+        debug_draw = ImageDraw.Draw(debug_rgba)
+
+        for idx, it in enumerate(selected):
+            item_id = str(it.get("id") or f"item_{idx}")
+            item_ids.append(item_id)
+
+            t = it.get("transform") or {}
+            x = float(t.get("x") or 0.0)
+            y = float(t.get("y") or 0.0)
+            w = float(t.get("w") or 0.0)
+            h = float(t.get("h") or 0.0)
+            r = float(t.get("rotation") or 0.0)
+            z = float(t.get("zIndex") or 0.0)
+
+            c = it.get("controls") or {}
+            prompt_text = str(c.get("prompt") or "")
+            strength_pct = _clamp(float(c.get("strength") or 100.0), 0.0, 100.0)
+            opacity_pct = _clamp(float(c.get("opacity") or 100.0), 0.0, 100.0)
+            feather_pct = _clamp(float(c.get("feather") or 0.0), 0.0, 100.0)
+
+            strength01 = strength_pct / 100.0
+            opacity01 = opacity_pct / 100.0
+            weight = 1.0
+            if apply_strength:
+                weight *= strength01
+            if apply_opacity:
+                weight *= opacity01
+
+            prompts.append(
+                {
+                    "id": item_id,
+                    "prompt": prompt_text,
+                    "strength01": float(strength01),
+                    "opacity01": float(opacity01),
+                    "featherPct": float(feather_pct),
+                    "zIndex": float(z),
+                }
+            )
+
+            pts = _rotated_rect_polygon_px(
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                rotation_deg=r,
+                canvas_w=cw,
+                canvas_h=ch,
+                out_w=int(width),
+                out_h=int(height),
+            )
+            if not pts:
+                continue
+
+            mask_img = Image.new("L", (int(width), int(height)), 0)
+            mask_draw = ImageDraw.Draw(mask_img)
+            mask_draw.polygon(pts, fill=255)
+
+            if apply_feather and feather_pct > 0.0:
+                item_w_px = (w / cw) * float(width) if cw > 0 else 0.0
+                item_h_px = (h / ch) * float(height) if ch > 0 else 0.0
+                base = max(0.0, min(item_w_px, item_h_px) * 0.5)
+                radius_px = _clamp((feather_pct / 100.0) * base, 0.0, 256.0)
+                if radius_px >= 0.5:
+                    mask_img = mask_img.filter(ImageFilter.GaussianBlur(radius=radius_px))
+
+            mask = (np.asarray(mask_img).astype(np.float32) / 255.0).clip(0.0, 1.0)
+            mask = (mask * float(weight)).clip(0.0, 1.0)
+            masks_np[idx, :, :] = mask
+
+            if include_debug_image:
+                color = _item_color(item_id)
+                fill = (color[0], color[1], color[2], 40)
+                outline = (color[0], color[1], color[2], 220)
+                debug_draw.polygon(pts, fill=fill, outline=outline)
+
+        if include_union_mask and n > 0:
+            union = np.max(masks_np[:n, :, :], axis=0)
+        else:
+            union = np.zeros((int(height), int(width)), dtype=np.float32)
+
+        if include_debug_image:
+            bg = Image.new("RGB", (int(width), int(height)), (27, 31, 42))
+            bg.paste(debug_rgba, mask=debug_rgba.split()[-1])
+            debug_image_tensor = _pil_to_image_tensor(bg)
+        else:
+            debug_image_tensor = _pil_to_image_tensor(
+                Image.new("RGB", (int(width), int(height)), (0, 0, 0))
+            )
+
+        debug = {
+            "ok": True,
+            "schema": schema or "",
+            "canvas_size": {"w": float(cw), "h": float(ch)},
+            "items_seen": len(raw_items),
+            "items_emitted": n,
+            "width": int(width),
+            "height": int(height),
+            "warnings": warnings,
+        }
+
+        masks_tensor = _mask_batch_to_tensor(
+            masks_np[:n, :, :] if n > 0 else masks_np[:1, :, :]
+        )
+        union_tensor = _mask_to_tensor(union)
+
+        return (
+            masks_tensor,
+            union_tensor,
+            json.dumps(item_ids),
+            json.dumps(selected),
+            json.dumps(prompts),
+            debug_image_tensor,
+            json.dumps(debug, indent=2),
+        )
+
+
+class CEPBatchMaskToImage:
+    """
+    Convert a MASK batch (BxHxW) into an IMAGE batch (BxHxWx3).
+    Useful for saving per-layer masks as dev artifacts via SaveImage.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "masks": ("MASK",),
+                "invert": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "debug_json")
+    FUNCTION = "to_image"
+    CATEGORY = "car-engine-pet"
+
+    def to_image(self, masks: torch.Tensor, invert: bool) -> Tuple[torch.Tensor, str]:
+        if not isinstance(masks, torch.Tensor):
+            raise ValueError("masks must be a torch.Tensor")
+
+        m = masks.float()
+        if m.dim() == 2:
+            m = m[None, ...]
+        if m.dim() != 3:
+            raise ValueError(f"masks must have shape [B,H,W] (got {tuple(m.shape)})")
+
+        m = torch.clamp(m, 0.0, 1.0)
+        if invert:
+            m = 1.0 - m
+
+        images = m.unsqueeze(-1).repeat(1, 1, 1, 3)
+        debug = {
+            "ok": True,
+            "batch": int(images.shape[0]),
+            "height": int(images.shape[1]),
+            "width": int(images.shape[2]),
+        }
+        return (images, json.dumps(debug, indent=2))
+
+
+class CEPItemMeta:
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "canvas": ("STRING", {"multiline": True, "default": "{}"}),
+                "item_id": ("STRING", {"default": ""}),
+                "fallback_to_type": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    RETURN_TYPES = (
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "FLOAT",
+        "FLOAT",
+        "FLOAT",
+        "STRING",
+    )
+    RETURN_NAMES = (
+        "meta_json",
+        "display_gallery_id",
+        "source_gallery_id",
+        "trigger_words_json",
+        "prompt",
+        "strength",
+        "opacity",
+        "feather_pct",
+        "debug_json",
+    )
+    FUNCTION = "meta"
+    CATEGORY = "car-engine-pet"
+
+    def meta(
+        self, canvas: str, item_id: str, fallback_to_type: bool
+    ) -> Tuple[str, str, str, str, str, float, float, float, str]:
+        payload, warnings = _safe_json_loads(canvas)
+        items = _iter_items(payload)
+        target = (item_id or "").strip()
+
+        for item in items:
+            cur = str(item.get("id") or item.get("name") or "")
+            if target and cur != target:
+                continue
+
+            norm = _normalize_item(item)
+            controls = norm.get("controls") or {}
+
+            prompt_text = str(controls.get("prompt") or "").strip()
+            if not prompt_text and fallback_to_type:
+                t = str(norm.get("type") or "").strip()
+                if t:
+                    prompt_text = t
+
+            strength01 = float(
+                _clamp(float(controls.get("strength") or 100.0), 0.0, 100.0) / 100.0, 0.0, 1.0
+            )
+            opacity01 = float(
+                _clamp(float(controls.get("opacity") or 100.0), 0.0, 100.0) / 100.0, 0.0, 1.0
+            )
+            feather_pct = float(_clamp(float(controls.get("feather") or 0.0), 0.0, 100.0))
+
+            display = norm.get("display") if isinstance(norm.get("display"), dict) else {}
+            source = norm.get("source") if isinstance(norm.get("source"), dict) else {}
+
+            display_id = str(display.get("galleryItemId") or "")
+            source_id = str(source.get("galleryItemId") or "")
+            trigger_words = source.get("triggerWords")
+            if not isinstance(trigger_words, list):
+                trigger_words = []
+
+            debug = {"ok": True, "found": True, "item_id": cur, "warnings": warnings}
+
+            return (
+                json.dumps(norm, indent=2),
+                display_id,
+                source_id,
+                json.dumps(trigger_words),
+                prompt_text,
+                strength01,
+                opacity01,
+                feather_pct,
+                json.dumps(debug, indent=2),
+            )
+
+        debug = {"ok": True, "found": False, "item_id": target, "warnings": warnings}
+        return ("{}", "", "", "[]", "", 0.0, 0.0, 0.0, json.dumps(debug, indent=2))
+
+
 NODE_CLASS_MAPPINGS = {
     "CarEnginePetPipeline": CarEnginePetPipeline,
     "CEPCanvasDecode": CEPCanvasDecode,
@@ -539,6 +967,9 @@ NODE_CLASS_MAPPINGS = {
     "CEPPromptCompose": CEPPromptCompose,
     "CEPDebug": CEPDebug,
     "CEPItemPrompt": CEPItemPrompt,
+    "CEPCanvasExtractBatch": CEPCanvasExtractBatch,
+    "CEPBatchMaskToImage": CEPBatchMaskToImage,
+    "CEPItemMeta": CEPItemMeta,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -549,4 +980,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "CEPPromptCompose": "CEP: Prompt Compose (Stub)",
     "CEPDebug": "CEP: Debug (Stub)",
     "CEPItemPrompt": "CEP: Item Prompt",
+    "CEPCanvasExtractBatch": "CEP: Canvas Extract (Batch)",
+    "CEPBatchMaskToImage": "CEP: Batch Mask To Image",
+    "CEPItemMeta": "CEP: Item Meta",
 }
