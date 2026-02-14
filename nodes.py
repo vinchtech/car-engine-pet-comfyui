@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import struct
+import time
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
@@ -67,6 +71,115 @@ def _item_color(item_id: str) -> Tuple[int, int, int]:
     g = 64 + (digest[1] % 160)
     b = 64 + (digest[2] % 160)
     return int(r), int(g), int(b)
+
+
+def _truncate_str(s: Any, max_len: int) -> Any:
+    if not isinstance(s, str):
+        return s
+    if len(s) <= max_len:
+        return s
+    return s[: max(0, max_len - 3)] + "..."
+
+
+def _truncate_meta(value: Any, max_str_len: int, depth: int = 0) -> Any:
+    # Keep node output reasonably small for auditing and UI display.
+    if depth > 4:
+        return "<max-depth>"
+    if isinstance(value, str):
+        return _truncate_str(value, max_str_len)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_truncate_meta(v, max_str_len, depth + 1) for v in value[:200]]
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for k, v in list(value.items())[:200]:
+            out[str(k)] = _truncate_meta(v, max_str_len, depth + 1)
+        return out
+    return _truncate_str(str(value), max_str_len)
+
+
+def _read_safetensors_header(path: str, max_header_bytes: int = 64 * 1024 * 1024) -> Dict[str, Any]:
+    with open(path, "rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise ValueError("Invalid safetensors file (missing header length)")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        if header_len <= 0 or header_len > max_header_bytes:
+            raise ValueError(f"Safetensors header length out of bounds: {header_len}")
+        header_bytes = f.read(int(header_len))
+        if len(header_bytes) != int(header_len):
+            raise ValueError("Invalid safetensors file (truncated header)")
+        try:
+            header = json.loads(header_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Invalid safetensors header JSON: {exc}") from exc
+        if not isinstance(header, dict):
+            raise ValueError("Invalid safetensors header (expected object)")
+        return header
+
+
+def _safetensors_tensor_names(header: Dict[str, Any]) -> List[str]:
+    return [k for k in header.keys() if isinstance(k, str) and k != "__metadata__"]
+
+
+def _guess_sd_family(keys: List[str], meta: Dict[str, Any] | None) -> str:
+    # Heuristics:
+    # - SDXL checkpoints typically contain "conditioner.*" keys (dual CLIP / embeddings).
+    # - SD1/2 checkpoints typically contain "cond_stage_model.*" keys.
+    # - Some checkpoints have explicit metadata.
+    if isinstance(meta, dict):
+        v = meta.get("modelspec.architecture") or meta.get("modelspec.model_type") or meta.get("sd_version")
+        if isinstance(v, str) and v.strip():
+            s = v.strip().lower()
+            if "sdxl" in s or "xl" in s:
+                return "sdxl"
+            if "sd1" in s or "sd2" in s:
+                return "sd1/2"
+
+    if any(k.startswith("conditioner.") for k in keys):
+        return "sdxl"
+    if any(k.startswith("cond_stage_model.") for k in keys):
+        return "sd1/2"
+    return "unknown"
+
+
+def _probe_unet_in_channels(header: Dict[str, Any]) -> Tuple[str, int | None, List[int] | None]:
+    candidates = [
+        "model.diffusion_model.input_blocks.0.0.weight",
+        "diffusion_model.input_blocks.0.0.weight",
+        "unet.conv_in.weight",
+    ]
+    for key in candidates:
+        spec = header.get(key)
+        if isinstance(spec, dict):
+            shape = spec.get("shape")
+            if isinstance(shape, list) and len(shape) >= 2 and all(isinstance(x, int) for x in shape):
+                return key, int(shape[1]), [int(x) for x in shape]
+    # Fallback: try to find something that looks like conv_in.
+    for key, spec in header.items():
+        if not isinstance(key, str):
+            continue
+        if "conv_in.weight" not in key and "input_blocks.0.0.weight" not in key:
+            continue
+        if isinstance(spec, dict):
+            shape = spec.get("shape")
+            if isinstance(shape, list) and len(shape) >= 2 and all(isinstance(x, int) for x in shape):
+                return key, int(shape[1]), [int(x) for x in shape]
+    return "", None, None
+
+
+def _match_filter(name: str, flt: str) -> bool:
+    t = (flt or "").strip()
+    if not t:
+        return True
+    if len(t) > 2 and t.startswith("/") and t.endswith("/"):
+        try:
+            r = re.compile(t[1:-1], re.IGNORECASE)
+            return bool(r.search(name))
+        except Exception:
+            return t.lower() in name.lower()
+    return t.lower() in name.lower()
 
 
 def _iter_items(canvas: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -345,6 +458,186 @@ class CarEnginePetPipeline:
         }
 
         return (json.dumps(debug, indent=2),)
+
+
+class CEPInspectModels:
+    """
+    Inspect local ComfyUI model files and return safetensors header metadata + light heuristics.
+
+    Notes:
+    - "img2img support" is not a checkpoint feature; any diffusion checkpoint can be used for
+      img2img by providing an init image/latent and setting denoise < 1.0.
+    - We *can* infer whether a checkpoint looks like an inpaint model (e.g. UNet in_channels=9).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "model_type": ("STRING", {"default": "checkpoints"}),
+                "filter": ("STRING", {"default": ""}),
+                "limit": ("INT", {"default": 50, "min": 1, "max": 5000}),
+                "include_paths": ("BOOLEAN", {"default": False}),
+                "include_metadata": ("BOOLEAN", {"default": True}),
+                "include_tensor_keys": ("BOOLEAN", {"default": False}),
+                "max_metadata_str_len": ("INT", {"default": 2000, "min": 64, "max": 20000}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("report_json", "report_txt")
+    FUNCTION = "report"
+    CATEGORY = "car-engine-pet"
+    OUTPUT_NODE = True
+
+    def report(
+        self,
+        model_type: str,
+        filter: str,
+        limit: int,
+        include_paths: bool,
+        include_metadata: bool,
+        include_tensor_keys: bool,
+        max_metadata_str_len: int,
+    ) -> Tuple[str, str]:
+        try:
+            import folder_paths  # type: ignore
+        except Exception as exc:
+            raise RuntimeError(f"ComfyUI folder_paths not available: {exc}") from exc
+
+        t0 = time.time()
+        model_type = (model_type or "").strip() or "checkpoints"
+        flt = (filter or "").strip()
+
+        available_types = sorted(list(getattr(folder_paths, "folder_names_and_paths", {}).keys()))
+        try:
+            filenames = list(folder_paths.get_filename_list(model_type))
+        except Exception:
+            debug = {
+                "ok": False,
+                "error": f"Unknown model_type '{model_type}'",
+                "available_types": available_types,
+            }
+            return (json.dumps(debug, indent=2), json.dumps(debug, indent=2))
+
+        filenames = [fn for fn in filenames if isinstance(fn, str)]
+        filenames.sort()
+        matched = [fn for fn in filenames if _match_filter(fn, flt)]
+        matched = matched[: max(1, int(limit))]
+
+        models: List[Dict[str, Any]] = []
+        for fn in matched:
+            full = None
+            try:
+                full = folder_paths.get_full_path(model_type, fn)
+            except Exception:
+                full = None
+
+            entry: Dict[str, Any] = {"name": fn, "type": model_type}
+
+            if full and include_paths:
+                entry["path"] = full
+
+            if full and os.path.exists(full):
+                try:
+                    entry["size_bytes"] = int(os.path.getsize(full))
+                except Exception:
+                    pass
+
+            ext = os.path.splitext(fn)[1].lower()
+            entry["ext"] = ext
+
+            if not full or not os.path.exists(full):
+                entry["ok"] = False
+                entry["error"] = "File not found on server"
+                models.append(entry)
+                continue
+
+            if ext != ".safetensors":
+                entry["ok"] = True
+                entry["note"] = "Not a .safetensors file; header inspection skipped"
+                models.append(entry)
+                continue
+
+            try:
+                header = _read_safetensors_header(full)
+                meta = header.get("__metadata__") if include_metadata else None
+                meta = meta if isinstance(meta, dict) else None
+
+                tensor_names = _safetensors_tensor_names(header)
+                family = _guess_sd_family(tensor_names, meta)
+                in_key, in_ch, in_shape = _probe_unet_in_channels(header)
+
+                entry["ok"] = True
+                entry["tensor_count"] = int(len(tensor_names))
+                entry["analysis"] = {
+                    "family_guess": family,
+                    "unet_in_weight_key": in_key,
+                    "unet_in_channels": in_ch,
+                    "unet_in_shape": in_shape,
+                    "is_inpaint_guess": bool(in_ch == 9),
+                    "supports_txt2img": True,
+                    "supports_img2img": True,
+                    "supports_inpaint": bool(in_ch == 9),
+                }
+
+                if meta is not None:
+                    entry["metadata"] = _truncate_meta(meta, int(max_metadata_str_len))
+
+                if include_tensor_keys:
+                    # Don't explode output: include first N and a count.
+                    entry["tensor_keys"] = tensor_names[:200]
+                    entry["tensor_keys_truncated"] = bool(len(tensor_names) > 200)
+            except Exception as exc:
+                entry["ok"] = False
+                entry["error"] = str(exc)
+
+            models.append(entry)
+
+        t1 = time.time()
+
+        report = {
+            "ok": True,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "model_type": model_type,
+            "filter": flt,
+            "limit": int(limit),
+            "available_types": available_types,
+            "matched": len(models),
+            "models": models,
+            "timing_ms": int((t1 - t0) * 1000.0),
+        }
+
+        lines: List[str] = []
+        lines.append(f"model_type: {model_type}")
+        if flt:
+            lines.append(f"filter: {flt}")
+        lines.append(f"matched: {len(models)}")
+        lines.append("")
+        for m in models:
+            name = str(m.get("name") or "")
+            ok = bool(m.get("ok"))
+            if not ok:
+                lines.append(f"- {name}: ERROR ({m.get('error')})")
+                continue
+
+            size_b = m.get("size_bytes")
+            size_mb = ""
+            try:
+                if isinstance(size_b, int) and size_b > 0:
+                    size_mb = f"{(float(size_b) / (1024.0 * 1024.0)):.1f}MB"
+            except Exception:
+                size_mb = ""
+
+            analysis = m.get("analysis") if isinstance(m.get("analysis"), dict) else {}
+            fam = analysis.get("family_guess") or "unknown"
+            in_ch = analysis.get("unet_in_channels")
+            inpaint = analysis.get("is_inpaint_guess")
+            lines.append(
+                f"- {name}{(' (' + size_mb + ')') if size_mb else ''}: family={fam} in_channels={in_ch} inpaint={inpaint}"
+            )
+
+        return (json.dumps(report, indent=2), "\n".join(lines) + "\n")
 
 
 class CEPCanvasDecode:
@@ -1064,6 +1357,7 @@ class CEPItemMeta:
 
 NODE_CLASS_MAPPINGS = {
     "CarEnginePetPipeline": CarEnginePetPipeline,
+    "CEPInspectModels": CEPInspectModels,
     "CEPCanvasDecode": CEPCanvasDecode,
     "CEPRenderCanvas": CEPRenderCanvas,
     "CEPItemMask": CEPItemMask,
@@ -1077,6 +1371,7 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "CarEnginePetPipeline": "Car Engine Pet Pipeline (Draft)",
+    "CEPInspectModels": "CEP: Inspect Models",
     "CEPCanvasDecode": "CEP: Canvas Decode (Stub)",
     "CEPRenderCanvas": "CEP: Render Canvas (Stub)",
     "CEPItemMask": "CEP: Item Mask (Stub)",

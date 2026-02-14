@@ -8,6 +8,7 @@ from .nodes import (
     CEPPromptCompose,
     CEPRenderCanvas,
     CarEnginePetPipeline,
+    CEPInspectModels,
 )
 
 NODE_CLASS_MAPPINGS = {
@@ -20,6 +21,7 @@ NODE_CLASS_MAPPINGS = {
     "CEPItemMask": CEPItemMask,
     "CEPPromptCompose": CEPPromptCompose,
     "CEPDebug": CEPDebug,
+    "CEPInspectModels": CEPInspectModels,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -32,6 +34,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "CEPItemMask": "CEP: Item Mask (Stub)",
     "CEPPromptCompose": "CEP: Prompt Compose (Stub)",
     "CEPDebug": "CEP: Debug (Stub)",
+    "CEPInspectModels": "CEP: Inspect Models",
 }
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
