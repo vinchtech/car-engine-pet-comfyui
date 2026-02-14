@@ -179,6 +179,24 @@ def _get_control_string(controls: Dict[str, Any], key: str, default: str) -> str
     return default
 
 
+def _get_control_bool(controls: Dict[str, Any], key: str, default: bool) -> bool:
+    v = controls.get(key)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if v == 1:
+            return True
+        if v == 0:
+            return False
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("1", "true", "yes", "y", "on"):
+            return True
+        if s in ("0", "false", "no", "n", "off"):
+            return False
+    return bool(default)
+
+
 def _normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
     item_id = str(item.get("id") or item.get("name") or "item")
     item_type = item.get("type")
@@ -190,9 +208,21 @@ def _normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
 
     controls = _get_item_controls(item)
     prompt = _get_control_string(controls, "prompt", "").strip()
+    negative_prompt = _get_control_string(
+        controls,
+        "negativePrompt",
+        _get_control_string(controls, "negative_prompt", "").strip(),
+    ).strip()
     strength = _clamp(_get_control_number(controls, "strength", 100.0), 0.0, 100.0)
     opacity = _clamp(_get_control_number(controls, "opacity", 100.0), 0.0, 100.0)
     feather = _clamp(_get_control_number(controls, "feather", 0.0), 0.0, 100.0)
+    mask_grow = _clamp(
+        _get_control_number(controls, "maskGrow", _get_control_number(controls, "grow", 0.0)),
+        -100.0,
+        100.0,
+    )
+    enabled = _get_control_bool(controls, "enabled", True)
+    use_as_style = _get_control_bool(controls, "useAsStyle", True)
 
     display = _get_item_display(item)
     source = _get_item_source(item)
@@ -210,9 +240,13 @@ def _normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
         },
         "controls": {
             "prompt": prompt,
+            "negativePrompt": negative_prompt,
             "strength": float(strength),
             "opacity": float(opacity),
             "feather": float(feather),
+            "maskGrow": float(mask_grow),
+            "enabled": bool(enabled),
+            "useAsStyle": bool(use_as_style),
         },
         "display": display,
         "source": source,
@@ -375,17 +409,30 @@ class CEPRenderCanvas:
         mask_img = Image.new("L", (int(width), int(height)), 0)
         mask_draw = ImageDraw.Draw(mask_img)
 
-        for item in items:
-            item_id = str(item.get("id") or item.get("name") or "item")
-            x, y, w, h = _get_item_rect(item)
+        for raw in items:
+            norm = _normalize_item(raw)
+            controls = norm.get("controls") if isinstance(norm.get("controls"), dict) else {}
+            if not bool(controls.get("enabled", True)):
+                continue
+
+            item_id = str(norm.get("id") or "item")
+            x, y, w, h = _get_item_rect(norm)
             if w <= 0 or h <= 0:
                 continue
-            r = _get_item_rotation_deg(item)
+
+            grow_pct = _clamp(float(controls.get("maskGrow") or 0.0), -100.0, 100.0)
+            grow_scale = max(0.01, 1.0 + (grow_pct / 100.0))
+            w2 = w * grow_scale
+            h2 = h * grow_scale
+            x2 = x - ((w2 - w) / 2.0)
+            y2 = y - ((h2 - h) / 2.0)
+
+            r = _get_item_rotation_deg(norm)
             pts = _rotated_rect_polygon_px(
-                x=x,
-                y=y,
-                w=w,
-                h=h,
+                x=x2,
+                y=y2,
+                w=w2,
+                h=h2,
                 rotation_deg=r,
                 canvas_w=cw,
                 canvas_h=ch,
@@ -437,20 +484,39 @@ class CEPItemMask:
         mask_img = Image.new("L", (int(width), int(height)), 0)
         mask_draw = ImageDraw.Draw(mask_img)
         matched = 0
+        disabled = False
+        controls: Dict[str, Any] = {}
+        matched_w = 0.0
+        matched_h = 0.0
+        mask_grow_pct = 0.0
 
-        for item in items:
-            cur = str(item.get("id") or item.get("name") or "")
+        for raw in items:
+            cur = str(raw.get("id") or raw.get("name") or "")
             if not target or cur != target:
                 continue
-            x, y, w, h = _get_item_rect(item)
+            norm = _normalize_item(raw)
+            controls = norm.get("controls") if isinstance(norm.get("controls"), dict) else {}
+            if not bool(controls.get("enabled", True)):
+                disabled = True
+                controls = {}
+                break
+
+            x, y, w, h = _get_item_rect(norm)
             if w <= 0 or h <= 0:
                 continue
-            r = _get_item_rotation_deg(item)
+            mask_grow_pct = _clamp(float(controls.get("maskGrow") or 0.0), -100.0, 100.0)
+            grow_scale = max(0.01, 1.0 + (mask_grow_pct / 100.0))
+            w2 = w * grow_scale
+            h2 = h * grow_scale
+            x2 = x - ((w2 - w) / 2.0)
+            y2 = y - ((h2 - h) / 2.0)
+
+            r = _get_item_rotation_deg(norm)
             pts = _rotated_rect_polygon_px(
-                x=x,
-                y=y,
-                w=w,
-                h=h,
+                x=x2,
+                y=y2,
+                w=w2,
+                h=h2,
                 rotation_deg=r,
                 canvas_w=cw,
                 canvas_h=ch,
@@ -461,19 +527,20 @@ class CEPItemMask:
                 continue
 
             mask_draw.polygon(pts, fill=255)
-            matched += 1
+            matched = 1
+            matched_w = w2
+            matched_h = h2
             # Only the first match (ids are expected to be unique)
             break
 
-        controls = _get_item_controls(item) if matched else {}
         feather_pct = _clamp(_get_control_number(controls, "feather", 0.0), 0.0, 100.0)
         strength_pct = _clamp(_get_control_number(controls, "strength", 100.0), 0.0, 100.0)
         opacity_pct = _clamp(_get_control_number(controls, "opacity", 100.0), 0.0, 100.0)
 
         if matched and feather_pct > 0.0:
             # Feather is specified as 0..100. Interpret as % of half the min item dimension.
-            item_w_px = (w / cw) * float(width) if cw > 0 else 0.0
-            item_h_px = (h / ch) * float(height) if ch > 0 else 0.0
+            item_w_px = (matched_w / cw) * float(width) if cw > 0 else 0.0
+            item_h_px = (matched_h / ch) * float(height) if ch > 0 else 0.0
             base = max(0.0, min(item_w_px, item_h_px) * 0.5)
             radius_px = _clamp((feather_pct / 100.0) * base, 0.0, 256.0)
             if radius_px >= 0.5:
@@ -487,9 +554,11 @@ class CEPItemMask:
         debug = {
             "ok": True,
             "matched": matched,
+            "disabled": disabled,
             "strength": float(strength_pct / 100.0),
             "opacity": float(opacity_pct / 100.0),
             "feather_pct": float(feather_pct),
+            "maskGrowPct": float(mask_grow_pct),
             "warnings": warnings,
         }
         return (_mask_to_tensor(mask), json.dumps(debug, indent=2))
@@ -518,7 +587,12 @@ class CEPPromptCompose:
 
         types: List[str] = []
         for it in items:
-            t = it.get("type")
+            norm = _normalize_item(it)
+            controls = norm.get("controls") if isinstance(norm.get("controls"), dict) else {}
+            if not bool(controls.get("enabled", True)):
+                continue
+
+            t = norm.get("type")
             if isinstance(t, str) and t.strip():
                 types.append(t.strip())
 
@@ -597,6 +671,16 @@ class CEPItemPrompt:
                 continue
 
             controls = _get_item_controls(item)
+            if not _get_control_bool(controls, "enabled", True):
+                debug = {
+                    "ok": True,
+                    "found": True,
+                    "disabled": True,
+                    "item_id": cur,
+                    "warnings": warnings,
+                }
+                return ("", 0.0, json.dumps(debug, indent=2))
+
             prompt = controls.get("prompt")
             prompt_text = prompt.strip() if isinstance(prompt, str) else ""
 
@@ -696,6 +780,9 @@ class CEPCanvasExtractBatch:
         selected: List[Dict[str, Any]] = []
         for it in items:
             norm = _normalize_item(it)
+            c = norm.get("controls") if isinstance(norm.get("controls"), dict) else {}
+            if not bool(c.get("enabled", True)):
+                continue
             t = norm.get("transform") or {}
             if float(t.get("w") or 0.0) <= 0.0 or float(t.get("h") or 0.0) <= 0.0:
                 continue
@@ -725,9 +812,13 @@ class CEPCanvasExtractBatch:
 
             c = it.get("controls") or {}
             prompt_text = str(c.get("prompt") or "")
+            negative_prompt_text = str(c.get("negativePrompt") or c.get("negative_prompt") or "")
             strength_pct = _clamp(float(c.get("strength") or 100.0), 0.0, 100.0)
             opacity_pct = _clamp(float(c.get("opacity") or 100.0), 0.0, 100.0)
             feather_pct = _clamp(float(c.get("feather") or 0.0), 0.0, 100.0)
+            mask_grow_pct = _clamp(float(c.get("maskGrow") or c.get("grow") or 0.0), -100.0, 100.0)
+            enabled = bool(c.get("enabled", True))
+            use_as_style = bool(c.get("useAsStyle", True))
 
             strength01 = strength_pct / 100.0
             opacity01 = opacity_pct / 100.0
@@ -741,18 +832,28 @@ class CEPCanvasExtractBatch:
                 {
                     "id": item_id,
                     "prompt": prompt_text,
+                    "negativePrompt": negative_prompt_text,
                     "strength01": float(strength01),
                     "opacity01": float(opacity01),
                     "featherPct": float(feather_pct),
+                    "maskGrowPct": float(mask_grow_pct),
+                    "enabled": bool(enabled),
+                    "useAsStyle": bool(use_as_style),
                     "zIndex": float(z),
                 }
             )
 
+            grow_scale = max(0.01, 1.0 + (mask_grow_pct / 100.0))
+            w2 = w * grow_scale
+            h2 = h * grow_scale
+            x2 = x - ((w2 - w) / 2.0)
+            y2 = y - ((h2 - h) / 2.0)
+
             pts = _rotated_rect_polygon_px(
-                x=x,
-                y=y,
-                w=w,
-                h=h,
+                x=x2,
+                y=y2,
+                w=w2,
+                h=h2,
                 rotation_deg=r,
                 canvas_w=cw,
                 canvas_h=ch,
@@ -767,8 +868,8 @@ class CEPCanvasExtractBatch:
             mask_draw.polygon(pts, fill=255)
 
             if apply_feather and feather_pct > 0.0:
-                item_w_px = (w / cw) * float(width) if cw > 0 else 0.0
-                item_h_px = (h / ch) * float(height) if ch > 0 else 0.0
+                item_w_px = (w2 / cw) * float(width) if cw > 0 else 0.0
+                item_h_px = (h2 / ch) * float(height) if ch > 0 else 0.0
                 base = max(0.0, min(item_w_px, item_h_px) * 0.5)
                 radius_px = _clamp((feather_pct / 100.0) * base, 0.0, 256.0)
                 if radius_px >= 0.5:
