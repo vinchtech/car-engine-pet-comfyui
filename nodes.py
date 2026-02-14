@@ -637,7 +637,14 @@ class CEPInspectModels:
                 f"- {name}{(' (' + size_mb + ')') if size_mb else ''}: family={fam} in_channels={in_ch} inpaint={inpaint}"
             )
 
-        return (json.dumps(report, indent=2), "\n".join(lines) + "\n")
+        report_json = json.dumps(report, indent=2)
+        report_txt = "\n".join(lines) + "\n"
+
+        # Output-node convention: return UI payload so results are visible in /history.
+        return {
+            "ui": {"report_json": [report_json], "report_txt": [report_txt]},
+            "result": (report_json, report_txt),
+        }
 
 
 class CEPCanvasDecode:
