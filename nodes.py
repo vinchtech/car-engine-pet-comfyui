@@ -173,12 +173,26 @@ def _match_filter(name: str, flt: str) -> bool:
     t = (flt or "").strip()
     if not t:
         return True
-    if len(t) > 2 and t.startswith("/") and t.endswith("/"):
-        try:
-            r = re.compile(t[1:-1], re.IGNORECASE)
-            return bool(r.search(name))
-        except Exception:
-            return t.lower() in name.lower()
+    # Allow regex syntax:
+    # - /pattern/        (case-insensitive by default)
+    # - /pattern/i       (explicit flag)
+    if len(t) > 2 and t.startswith("/") and t.count("/") >= 2:
+        last = t.rfind("/")
+        if last > 0:
+            pattern = t[1:last]
+            flags = t[last + 1 :]
+            re_flags = 0
+            if "i" in flags:
+                re_flags |= re.IGNORECASE
+            else:
+                # Maintain prior behavior: /re/ is case-insensitive by default.
+                if flags == "":
+                    re_flags |= re.IGNORECASE
+            try:
+                r = re.compile(pattern, re_flags)
+                return bool(r.search(name))
+            except Exception:
+                return t.lower() in name.lower()
     return t.lower() in name.lower()
 
 
