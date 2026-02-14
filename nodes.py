@@ -8,6 +8,8 @@ import numpy as np
 import torch
 from PIL import Image, ImageColor, ImageDraw, ImageFilter
 
+# NOTE: deploy pipeline smoke-test (no functional changes).
+
 
 def _safe_json_loads(text: str) -> Tuple[Dict[str, Any], List[str]]:
     warnings: List[str] = []
