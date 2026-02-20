@@ -27,6 +27,29 @@ def _tensor_images_to_data_urls(images: torch.Tensor) -> List[str]:
     return results
 
 
+def _flatten_image_tensor(images: torch.Tensor) -> torch.Tensor:
+    if not getattr(images, "is_nested", False):
+        if len(images.shape) == 5:
+            return images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+        return images
+
+    image_tensors = images.unbind()
+    if not image_tensors:
+        raise ValueError("images is empty nested tensor")
+
+    normalized: List[torch.Tensor] = []
+    for image in image_tensors:
+        if image.ndim == 3:
+            normalized.append(image.unsqueeze(0))
+        elif image.ndim == 4:
+            normalized.append(image)
+        else:
+            raise ValueError(
+                "Nested IMAGE tensor must contain 3D or 4D tensors"
+            )
+    return torch.cat(normalized, dim=0)
+
+
 def _clamp(x: float, lo: float, hi: float) -> float:
     return float(max(lo, min(hi, x)))
 
@@ -185,11 +208,7 @@ class CEPImageOutput:
     ) -> Dict[str, Any]:
         if not isinstance(images, torch.Tensor):
             raise ValueError("images must be an IMAGE tensor")
-        if getattr(images, "is_nested", False):
-            images = images.unbind()[0]
-
-        if len(images.shape) == 5:
-            images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+        images = _flatten_image_tensor(images)
 
         data_urls = _tensor_images_to_data_urls(images)
         results: List[Dict[str, str]] = [
