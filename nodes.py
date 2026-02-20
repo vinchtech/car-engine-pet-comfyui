@@ -42,7 +42,7 @@ def _flatten_image_tensor(images: torch.Tensor) -> torch.Tensor:
         if image.ndim == 3:
             normalized.append(image.unsqueeze(0))
         elif image.ndim == 4:
-            normalized.append(image)
+            normalized.append(image.reshape(-1, image.shape[-3], image.shape[-2], image.shape[-1]))
         else:
             raise ValueError(
                 "Nested IMAGE tensor must contain 3D or 4D tensors"
