@@ -28,26 +28,30 @@ def _tensor_images_to_data_urls(images: torch.Tensor) -> List[str]:
 
 
 def _flatten_image_tensor(images: torch.Tensor) -> torch.Tensor:
-    if not getattr(images, "is_nested", False):
-        if len(images.shape) == 5:
-            return images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+    if getattr(images, "is_nested", False):
+        image_tensors = images.unbind()
+        if not image_tensors:
+            raise ValueError("images is empty nested tensor")
+
+        normalized: List[torch.Tensor] = []
+        for image in image_tensors:
+            if image.ndim == 3:
+                normalized.append(image.unsqueeze(0))
+            elif image.ndim == 4:
+                normalized.append(image.reshape(-1, image.shape[-3], image.shape[-2], image.shape[-1]))
+            else:
+                raise ValueError("Nested IMAGE payload must contain 3D or 4D tensors")
+
+        return torch.cat(normalized, dim=0)
+
+    if not isinstance(images, torch.Tensor):
+        raise ValueError("images must be an IMAGE tensor")
+
+    if images.dim() == 5:
+        return images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+    if images.dim() == 4:
         return images
-
-    image_tensors = images.unbind()
-    if not image_tensors:
-        raise ValueError("images is empty nested tensor")
-
-    normalized: List[torch.Tensor] = []
-    for image in image_tensors:
-        if image.ndim == 3:
-            normalized.append(image.unsqueeze(0))
-        elif image.ndim == 4:
-            normalized.append(image.reshape(-1, image.shape[-3], image.shape[-2], image.shape[-1]))
-        else:
-            raise ValueError(
-                "Nested IMAGE tensor must contain 3D or 4D tensors"
-            )
-    return torch.cat(normalized, dim=0)
+    raise ValueError("images must be an IMAGE tensor with shape [N, H, W, C]")
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
@@ -90,12 +94,16 @@ class CEPRegionalDenoiseLatent:
             raise ValueError("LATENT input must include 'samples'")
 
         samples = latent["samples"]
-        if not isinstance(samples, torch.Tensor):
+        if not isinstance(samples, torch.Tensor) and not getattr(samples, "is_nested", False):
             raise ValueError("LATENT 'samples' must be a tensor")
-        if len(samples.shape) == 5:
-            samples = samples.reshape(-1, samples.shape[-3], samples.shape[-2], samples.shape[-1])
+        if getattr(samples, "is_nested", False):
+            if not hasattr(samples, "unbind"):
+                raise ValueError("LATENT 'samples' must expose unbind() when nested")
+        else:
+            if len(samples.shape) == 5:
+                samples = samples.reshape(-1, samples.shape[-3], samples.shape[-2], samples.shape[-1])
 
-        if not isinstance(background_mask, torch.Tensor):
+        if not isinstance(background_mask, torch.Tensor) and not getattr(background_mask, "is_nested", False):
             raise ValueError("background_mask must be a MASK tensor")
 
         if getattr(samples, "is_nested", False):
@@ -206,8 +214,6 @@ class CEPImageOutput:
         self,
         images: torch.Tensor,
     ) -> Dict[str, Any]:
-        if not isinstance(images, torch.Tensor):
-            raise ValueError("images must be an IMAGE tensor")
         images = _flatten_image_tensor(images)
 
         data_urls = _tensor_images_to_data_urls(images)

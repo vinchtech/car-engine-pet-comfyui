@@ -39,32 +39,47 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from nodes import CEPRegionalDenoiseLatent, CEPImageOutput  # noqa: E402
 
 
-# "Real" payload mocks that mirror ComfyUI runtime shapes used by these nodes.
 _REAL_LATENT_DENSE = {
     "samples": torch.tensor(
-        [[
-            [[[1.0, -0.5], [0.2, 0.8]], [[-1.0, 0.0], [1.2, -0.3]], [[0.5, 0.25], [-0.4, 0.9]], [[-0.7, 0.1], [0.4, -0.2]],
-        ],],
-    dtype=torch.float32,
+        [
+            [
+                [[1.0, -0.5], [0.2, 0.8]],
+                [[-1.0, 0.0], [1.2, -0.3]],
+                [[0.5, 0.25], [-0.4, 0.9]],
+                [[-0.7, 0.1], [0.4, -0.2]],
+            ]
+        ],
+        dtype=torch.float32,
     ),
     "meta": {"batch_size": 1, "guidance": "mock"},
 }
 
 _REAL_MASK_DENSE = torch.tensor(
-    [[[1.0, 0.0], [0.25, 0.75]],],
+    [[
+        [1.0, 0.0],
+        [0.25, 0.75],
+    ]],
     dtype=torch.float32,
 )
 
 _REAL_IMAGE_DENSE = torch.tensor(
     [
-        [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
+        [
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+        ],
+        [
+            [[0.2, 0.4, 0.6], [0.1, 0.2, 0.3]],
+            [[0.9, 0.8, 0.7], [0.6, 0.5, 0.4]],
+        ],
+    ],
     dtype=torch.float32,
 )
 
-_REAL_IMAGE_DENSE_BATCH = _REAL_IMAGE_DENSE.unsqueeze(0).repeat(2, 1, 1, 1)
+_REAL_IMAGE_DENSE_BATCH = _REAL_IMAGE_DENSE.unsqueeze(1).repeat(1, 1, 1, 1, 1)
 
 
-class _NestedMock:
+class _MockNestedTensor:
     is_nested = True
 
     def __init__(self, tensors):
@@ -73,15 +88,6 @@ class _NestedMock:
     def unbind(self):
         return self._tensors
 
-    @property
-    def is_nested(self):
-        return True
-
-
-class _MockNestedTensor(_NestedMock):
-    def __repr__(self):
-        return f"_MockNestedTensor(len={len(self._tensors)})"
-
 
 class _RealMockDataMixin:
     @staticmethod
@@ -89,14 +95,26 @@ class _RealMockDataMixin:
         return _MockNestedTensor(
             [
                 torch.tensor(
-                    [[
-                        [[[0.5, -0.5], [0.0, 0.75]], [[-0.2, 0.25], [0.4, -0.1]], [[1.0, -1.0], [0.3, 0.6]], [[-0.6, 0.2], [0.8, -0.3]],
-                    ]], dtype=torch.float32
+                    [
+                        [
+                            [[0.5, -0.5], [0.0, 0.75]],
+                            [[-0.2, 0.25], [0.4, -0.1]],
+                            [[1.0, -1.0], [0.3, 0.6]],
+                            [[-0.6, 0.2], [0.8, -0.3]],
+                        ]
+                    ],
+                    dtype=torch.float32,
                 ),
                 torch.tensor(
-                    [[
-                        [[-0.2, 0.2], [0.3, -0.4]], [[0.1, -0.6], [0.7, 0.2]], [[-0.7, 0.5], [0.9, -0.8]], [[0.4, -0.9], [0.05, 0.33]],
-                    ]], dtype=torch.float32
+                    [
+                        [
+                            [[-0.2, 0.2], [0.3, -0.4]],
+                            [[0.1, -0.6], [0.7, 0.2]],
+                            [[-0.7, 0.5], [0.9, -0.8]],
+                            [[0.4, -0.9], [0.05, 0.33]],
+                        ]
+                    ],
+                    dtype=torch.float32,
                 ),
             ]
         )
@@ -115,10 +133,19 @@ class _RealMockDataMixin:
         return _MockNestedTensor(
             [
                 torch.tensor(
-                    [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                     [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
+                    [
+                        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                        [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+                    ],
                     dtype=torch.float32,
-                )
+                ),
+                torch.tensor(
+                    [
+                        [[0.2, 0.1, 0.2], [0.3, 0.4, 0.5]],
+                        [[0.6, 0.7, 0.8], [0.9, 1.0, 0.0]],
+                    ],
+                    dtype=torch.float32,
+                ),
             ]
         )
 
@@ -127,11 +154,17 @@ class _RealMockDataMixin:
         return _MockNestedTensor(
             [
                 torch.tensor(
-                    [[[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [[0.0, 1.0, 0.0], [1.0, 1.0, 1.0]]],
+                    [
+                        [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                        [[0.0, 1.0, 0.0], [1.0, 1.0, 1.0]],
+                    ],
                     dtype=torch.float32,
                 ).unsqueeze(0),
                 torch.tensor(
-                    [[[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], [[0.7, 0.8, 0.9], [1.0, 0.5, 0.0]]],
+                    [
+                        [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+                        [[0.7, 0.8, 0.9], [1.0, 0.5, 0.0]],
+                    ],
                     dtype=torch.float32,
                 ).unsqueeze(0),
             ]
@@ -143,36 +176,25 @@ class TestCEPImageOutput(unittest.TestCase, _RealMockDataMixin):
         self.node = CEPImageOutput()
 
     def test_emit_preserves_real_nested_3d_frames(self) -> None:
-        # Real 3D nested images are realistic for ComfyUI nested IMAGE payloads.
-        images = _MockNestedTensor(
-            [
-                torch.tensor(
-                    [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                     [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
-                    dtype=torch.float32,
-                ),
-                torch.tensor(
-                    [[[0.2, 0.0, 0.4], [0.4, 0.2, 0.1]],
-                     [[0.9, 0.8, 0.7], [0.6, 0.5, 0.4]]],
-                    dtype=torch.float32,
-                ),
-            ]
-        )
+        images = self.make_nested_images_3d()
         result = self.node.emit(images)
+
+        self.assertIn("images", result)
         self.assertEqual(len(result["images"]), 2)
-        self.assertTrue(all(item["type"] == "url" for item in result["images"]))
+        self.assertEqual(len(result["result"]), 2)
+        self.assertEqual(len(result["ui"]["images"]), 2)
 
     def test_emit_preserves_real_nested_hwc_frames(self) -> None:
-        # Real mock with explicit HWC nested image entries.
         images = self.make_nested_images_hwc()
         result = self.node.emit(images)
+
         self.assertEqual(len(result["ui"]["images"]), 2)
         self.assertEqual(len(result["result"]), 2)
 
-    def test_emit_preserves_real_dense_5d_batch(self) -> None:
-        # Dense [N,1,H,W,C] style tensor converted from ComfyUI-like flow.
-        dense = _REAL_IMAGE_DENSE_BATCH.unsqueeze(1)
+    def test_emit_preserves_real_dense_5d_frames(self) -> None:
+        dense = _REAL_IMAGE_DENSE.unsqueeze(1)
         result = self.node.emit(dense)
+
         self.assertEqual(len(result["images"]), 2)
         self.assertTrue(result["images"][0]["data"].startswith("data:image/png;base64,"))
 
@@ -193,10 +215,18 @@ class TestCEPRegionalDenoiseLatent(unittest.TestCase, _RealMockDataMixin):
 
     def test_apply_real_dense_deterministic_with_seed(self) -> None:
         (first,) = self.node.apply(
-            {"samples": _REAL_LATENT_DENSE["samples"].clone()}, _REAL_MASK_DENSE, 0.2, 0.8, seed=123
+            {"samples": _REAL_LATENT_DENSE["samples"].clone()},
+            _REAL_MASK_DENSE,
+            0.2,
+            0.8,
+            seed=123,
         )
         (second,) = self.node.apply(
-            {"samples": _REAL_LATENT_DENSE["samples"].clone()}, _REAL_MASK_DENSE, 0.2, 0.8, seed=123
+            {"samples": _REAL_LATENT_DENSE["samples"].clone()},
+            _REAL_MASK_DENSE,
+            0.2,
+            0.8,
+            seed=123,
         )
         self.assertTrue(torch.equal(first["samples"], second["samples"]))
 
