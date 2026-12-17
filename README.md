@@ -6,7 +6,7 @@ Custom node pack for SDXL Turbo regional and step-window sampling experiments.
 
 ```bash
 cd /path/to/ComfyUI/custom_nodes
-git clone git@github.com:veighnsche/car-engine-pet-comfyui.git
+git clone git@github.com:vinchtech/car-engine-pet-comfyui.git
 ```
 
 Restart ComfyUI after changes.
